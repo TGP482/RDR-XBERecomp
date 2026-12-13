@@ -259,6 +259,31 @@ float4 occlusion_apply(float4 pos : SV_Position) : SV_Target {
 }
 )";
 
+// the frame with the panel over it into an HDR10 swap chain as Windows shows SDR: sRGB decoded, at its SDR white
+inline constexpr const char* kSdrHdr10Hlsl = R"(
+cbuffer P : register(b1) { float4 p0; };
+Texture2D frame : register(t0);
+Texture2D ui : register(t1);
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 t = float2((id << 1) & 2, id & 2);
+    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+static const float3x3 k709To2020 = {0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956};
+float3 to_linear(float3 c) { return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c)); }
+float3 pq(float3 nits) {
+    float3 y = pow(saturate(nits / 10000), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
+}
+// p0.x: SDR white nits
+float4 psmain(float4 pos : SV_Position) : SV_Target {
+    int3 px = int3(pos.xy, 0);
+    float3 f = to_linear(frame.Load(px).rgb);
+    float4 u = ui.Load(px);
+    float3 panel = to_linear(u.a > 0 ? u.rgb / u.a : 0);
+    return float4(pq(mul(k709To2020, lerp(f, panel, u.a)) * p0.x), 1);
+}
+)";
+
 // HDR output: the frame and the panel as HDR10, SDR white at Windows' SDR content brightness
 inline constexpr const char* kHdrHlsl = R"(
 cbuffer P : register(b1) { float4 p0; float4 p1; };
