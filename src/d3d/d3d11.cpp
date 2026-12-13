@@ -285,7 +285,7 @@ private:
     // the renderer's own passes, pass_hlsl.h sources with a vs: t0 to t2 read, n floats of p at b1
     const Pass* EnsurePostPass(const char* hlsl, const char* entry);
     void DrawPostPass(const Pass& pass, ID3D11RenderTargetView* out, ID3D11ShaderResourceView* const in[3],
-                      const float* p, size_t n);
+                      const float* p, size_t n, ID3D11BlendState* blend = nullptr);
     bool CreatePostTexture(PostTexture& t, DXGI_FORMAT f, uint32_t w, uint32_t h);
 
     // targets
@@ -333,6 +333,29 @@ private:
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void DrawGeometry(const Assembled& a);
     UINT Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buffer>& buf);
+
+    // ambient occlusion over the scene
+    struct AoPass {
+        const char* entry;
+        bool multiply = false;  // into the target's colour
+        ID3D11RenderTargetView* rtv;
+        ID3D11ShaderResourceView* depth = nullptr;
+        ID3D11ShaderResourceView* src = nullptr;
+        float step_x = 0;
+        float step_y = 0;
+    };
+    struct AoFrame {
+        float c[20];
+        RECT rect;
+        D3D11_VIEWPORT vp;
+        uint32_t depth_samples;
+        bool gtao;
+    };
+    // Occlusion, in order, each callee right after its caller
+    void Occlusion(const State& s, const float p[xdk::kOcclusionParams]);
+    bool EnsureAoTargets(uint32_t w, uint32_t h);
+    void DrawOcclusionPasses(Target& rt, Target& ds, const AoFrame& f);
+    bool DrawAoPass(const AoFrame& f, const AoPass& pass);
 
     // visibility tests
     uint32_t BeginCountedDraw(const State& s);
@@ -445,6 +468,7 @@ private:
     ComPtr<ID3D11DepthStencilState> depth_copy_;   // depth always written
     ComPtr<ID3D11DepthStencilState> clear_depth_[4];  // by kClearZ | kClearStencil
     ComPtr<ID3D11BlendState> over_blend_;
+    ComPtr<ID3D11BlendState> multiply_blend_;  // the colour times the source, the target's alpha kept
     ComPtr<ID3D11BlendState> channel_blend_[16];  // by colour write mask
     ComPtr<ID3D11SamplerState> blit_samplers_[4];  // linear at slot 0, point at 1 to 3
     std::unordered_map<uint64_t, Pass> passes_;
@@ -485,6 +509,7 @@ private:
     PostTexture smaa_[kSmaaTargets];
     ComPtr<ID3D11ShaderResourceView> smaa_lut_[2];  // area, search
     DXGI_FORMAT smaa_fmt_ = DXGI_FORMAT_UNKNOWN;
+    PostTexture ao_[2];  // ambient occlusion: the raw pass and its first blur, each with view z beside it
     uint8_t ramp_[768] = {};
     bool ramp_dirty_ = false;
     bool gamma_ = false;
@@ -687,6 +712,9 @@ void D3D11Backend::CreatePassStates() {
     b.BlendOp = b.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     b.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     dev_->CreateBlendState(&bd, &over_blend_);
+    b.SrcBlend = D3D11_BLEND_ZERO;
+    b.DestBlend = D3D11_BLEND_SRC_COLOR;
+    dev_->CreateBlendState(&bd, &multiply_blend_);
     // D3DCLEAR_TARGET_R/G/B/A are bits 4 to 7, Direct3D's write mask has the same order
     for (uint8_t mask = 0; mask < 16; mask++) {
         D3D11_BLEND_DESC cd{};
@@ -823,11 +851,12 @@ const Pass* D3D11Backend::EnsurePostPass(const char* hlsl, const char* entry) {
 
 // into out over the viewport and scissor the caller set
 void D3D11Backend::DrawPostPass(const Pass& pass, ID3D11RenderTargetView* out, ID3D11ShaderResourceView* const in[3],
-                                const float* p, size_t n) {
+                                const float* p, size_t n, ID3D11BlendState* blend) {
     ctx_->OMSetRenderTargets(1, &out, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     ctx_->PSSetShaderResources(0, 3, in);
     BindPass(pass, p, n * sizeof(float));
+    if (blend) ctx_->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
     ctx_->Draw(3, 0);
 }
 
@@ -1687,6 +1716,71 @@ void D3D11Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
     }
 }
 
+// kAoHlsl over multisampled depth
+const char* AoMsHlsl() {
+    static const std::string text = std::string("#define MS 1\n") + kAoHlsl;
+    return text.c_str();
+}
+
+// over the frame's own scene only, views drawn to smaller targets are left
+void D3D11Backend::Occlusion(const State& s, const float p[xdk::kOcclusionParams]) {
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || rt->range != 1) return;
+    if (ds->w != rt->w || ds->h != rt->h || ds->samples != rt->samples) return;
+    const Viewport& v = s.viewport;
+    float zr = v.max_z - v.min_z;
+    RECT rect = ScaledViewportRect(v, *rt);
+    if (rect.right <= rect.left || rect.bottom <= rect.top || zr <= 0) return;
+    if (!EnsureAoTargets(rt->w, rt->h)) return;
+    AoFrame f{.rect = rect,
+              .vp = {0, 0, float(rt->w), float(rt->h), 0, 1},
+              .depth_samples = ds->samples,
+              .gtao = p[9] != 0};
+    FillOcclusionConstants(v, p, rect, f.c);
+    DrawOcclusionPasses(*rt, *ds, f);
+}
+
+bool D3D11Backend::EnsureAoTargets(uint32_t w, uint32_t h) {
+    if (ao_[1].res && ao_[1].w == w && ao_[1].h == h) return true;
+    for (PostTexture& t : ao_) {
+        if (!CreatePostTexture(t, kAoFormat, w, h)) return false;
+    }
+    LOGR("d3d11: ambient occlusion %ux%u", w, h);
+    return true;
+}
+
+// occlusion from ds's depth, blurred across, then blurred down and multiplied into rt
+void D3D11Backend::DrawOcclusionPasses(Target& rt, Target& ds, const AoFrame& f) {
+    AoPass occlusion{.entry = f.gtao ? "gtao" : "occlusion", .rtv = ao_[0].rtv.Get(), .depth = ds.srv.Get()};
+    if (!DrawAoPass(f, occlusion)) return;
+    AoPass blur{.entry = "occlusion_blur", .rtv = ao_[1].rtv.Get(), .src = ao_[0].srv.Get(), .step_x = 1};
+    if (!DrawAoPass(f, blur)) return;
+    AoPass apply{.entry = "occlusion_apply", .multiply = true, .rtv = rt.rtv.Get(), .src = ao_[1].srv.Get(),
+                 .step_y = 1};
+    DrawAoPass(f, apply);
+    rt.drawn = true;
+    rt.resolved = false;
+}
+
+// t0 depth, t1 the pass before; ms: the depth it reads is multisampled
+bool D3D11Backend::DrawAoPass(const AoFrame& f, const AoPass& pass) {
+    bool ms = pass.depth && f.depth_samples > 1;
+    const Pass* shaders = EnsurePostPass(ms ? AoMsHlsl() : kAoHlsl, pass.entry);
+    if (!shaders) return false;
+    float c[20];
+    std::memcpy(c, f.c, sizeof(c));
+    // kAoHlsl's opt.zw: this pass's blur step
+    c[14] = pass.step_x;
+    c[15] = pass.step_y;
+    ctx_->RSSetViewports(1, &f.vp);
+    ctx_->RSSetScissorRects(1, &f.rect);
+    ID3D11ShaderResourceView* const in[3] = {pass.depth, pass.src, nullptr};
+    // the alpha the game's blends read stays
+    DrawPostPass(*shaders, pass.rtv, in, c, 20, pass.multiply ? multiply_blend_.Get() : nullptr);
+    return true;
+}
+
 // a draw while the title counts visible pixels gets an occlusion query of its own, kNoQuery otherwise
 uint32_t D3D11Backend::BeginCountedDraw(const State& s) {
     if (!s.simple[kMCountEnable >> 2]) return kNoQuery;
@@ -1826,8 +1920,12 @@ void D3D11Backend::ClearRects(Target& t, const ClearArgs& c, const float col[4],
 void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                          uint32_t stencil) {
     PerfScope perf_clear{g_perf.clear};
-    // ambient occlusion's parameters, not drawn by this renderer
-    if (flags & xdk::kClearOcclusion) return;
+    if (flags & xdk::kClearOcclusion) {
+        float p[xdk::kOcclusionParams];
+        std::memcpy(p, rects, sizeof(p));
+        Occlusion(s, p);
+        return;
+    }
     if (cap_.file) {
         CapStep(s.rt);
         fprintf(cap_.file, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_.i++, s.rt.data, s.zs.data,
