@@ -97,6 +97,7 @@ VkFormat Vk(DXGI_FORMAT f) {
         case DXGI_FORMAT_R16G16_SINT: return VK_FORMAT_R16G16_SINT;
         case DXGI_FORMAT_R16G16B16A16_SINT: return VK_FORMAT_R16G16B16A16_SINT;
         case DXGI_FORMAT_R10G10B10A2_UNORM: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case DXGI_FORMAT_R16G16B16A16_UNORM: return VK_FORMAT_R16G16B16A16_UNORM;
         default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -717,7 +718,7 @@ private:
     bool EnsureSmaaLookups();
     bool EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     bool DrawSmaaPasses(Image& src);
-    void BlitFrame(Image& src);
+    void BlitFrame(Image& src, DXGI_FORMAT rtv);
     void RenderUi();
     void PresentImage(uint32_t index);
     void ResetFrame();
@@ -785,6 +786,7 @@ private:
     bool hdr_want_ = false;  // the swap chain was made for a display with Windows HDR on
     bool hdr_out_ = false;   // the swap chain is HDR10
     float paper_nits_ = kDefaultPaperNits;
+    float peak_nits_ = kDefaultPeakNits;
     Image out_[2];  // the frame and the panel, each drawn alone before they go out together
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
@@ -2962,8 +2964,11 @@ void VulkanBackend::DetectHdr() {
     DXGI_OUTPUT_DESC1 desc{};
     bool found = factory_ && FindOutput(factory_.Get(), mon, desc);
     hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    peak_nits_ = found && desc.MaxLuminance > 0 ? desc.MaxLuminance : kDefaultPeakNits;
     paper_nits_ = SdrWhiteNits(mon);
-    LOGR("Display HDR: %s, SDR white %.0f nits", hdr_display_ ? "on" : "off", paper_nits_);
+    app::HdrDisplay() = hdr_display_;
+    LOGR("Display HDR: %s, peak %.0f nits, SDR white %.0f nits", hdr_display_ ? "on" : "off", peak_nits_,
+         paper_nits_);
 }
 
 void VulkanBackend::ResizeSwap() {
@@ -3141,7 +3146,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     black.clearValue.color.float32[3] = 1;
     VkClearRect all{{{0, 0}, {bb_w_, bb_h_}}, 0, 1};
     vkCmdClearAttachments(Cmd(), 1, &black, 1, &all);
-    if (shown) BlitFrame(*shown);
+    if (shown) BlitFrame(*shown, kBgra);
     RenderUi();
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
@@ -3149,27 +3154,31 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
 // the frame and the panel targets at the swap chain's size
 bool VulkanBackend::EnsureOutTargets() {
     if (out_[1].image && out_[1].w == bb_w_ && out_[1].h == bb_h_) return true;
-    for (Image& o : out_) {
-        Retire(o);
-        if (!CreateImage({kSwapFormat, bb_w_, bb_h_, kColorUsage}, o)) return false;
+    const VkFormat f[2] = {Vk(kHdrFormat), kSwapFormat};
+    for (int i = 0; i < 2; i++) {
+        Retire(out_[i]);
+        if (!CreateImage({f[i], bb_w_, bb_h_, kColorUsage}, out_[i])) return false;
     }
     return true;
 }
 
-// the frame and the panel each into a target of their own, then both into the swap chain image at SDR white
+// the frame and the panel each into a target of their own, then both into the swap chain image; the panel stays at
+// SDR white, the frame too unless HDR output expands it towards the display's peak
 void VulkanBackend::DrawHdr10Frame(Image* shown, Image& bb) {
-    VkPipeline p = EnsurePassPipeline({kSdrHdr10Hlsl, "vs", "psmain", bb.format});
+    bool expand = app::Rdr().hdr_output;
+    PassKey sdr{kSdrHdr10Hlsl, "vs", "psmain", bb.format};
+    VkPipeline p = EnsurePassPipeline(expand ? PassKey{kHdrHlsl, "vs", "hdr10", bb.format} : sdr);
     if (!p) return;
     for (Image& o : out_) ClearImage(o);
     SetBlitTarget(out_[0]);
-    if (shown) BlitFrame(*shown);
+    if (shown) BlitFrame(*shown, kHdrFormat);
     SetBlitTarget(out_[1]);
     RenderUi();
     Transition(out_[0], kReadOnly);
     Transition(out_[1], kReadOnly);
     SetBlitTarget(bb);
     const VkImageView views[kStages] = {out_[0].view, out_[1].view};
-    float c[4] = {paper_nits_};
+    float c[4] = {paper_nits_, peak_nits_};
     DrawFullScreen(p, c, sizeof(c), views);
 }
 
@@ -3242,7 +3251,7 @@ bool VulkanBackend::DrawSmaaPasses(Image& src) {
     return true;
 }
 
-void VulkanBackend::BlitFrame(Image& src) {
+void VulkanBackend::BlitFrame(Image& src, DXGI_FORMAT rtv) {
     // the output's own shape, 4:3 in the middle of a narrower one
     float aspect = app::OutputAspect();
     float w = float(bb_w_);
@@ -3254,7 +3263,7 @@ void VulkanBackend::BlitFrame(Image& src) {
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
     uint32_t mode = std::min(app::Rdr().colour_blind, 3u);
     std::array<float, 9> colour = mode ? ColourBlindMatrix(mode) : std::array<float, 9>{};
-    Blit(src.view, uv, {.gamma = gamma_, .colour = mode ? colour.data() : nullptr});
+    Blit(src.view, uv, {.gamma = gamma_, .rtv = rtv, .colour = mode ? colour.data() : nullptr});
 }
 
 void VulkanBackend::RenderUi() {
