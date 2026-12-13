@@ -150,11 +150,12 @@ bool Compressed(DXGI_FORMAT f) {
 }
 
 struct Target : TargetBase {
+    uint32_t samples = 1;  // above 1 on the screen sized targets under MSAA
     ComPtr<ID3D11Texture2D> res;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> srv;
-    // a copy read by draws that sample the target they render to
+    // a single sample copy read by draws that sample the target they render to, or of a multisampled one
     ComPtr<ID3D11Texture2D> fb;
     ComPtr<ID3D11ShaderResourceView> fb_srv;
     bool resolved = false;  // fb holds a multisampled target's resolve since its last write
@@ -207,7 +208,7 @@ struct Program {
 struct StateKey {
     uint32_t blend, src, dst, op, wmask;
     uint32_t zen, zwrite, zfunc, sten, sfunc, smask, swmask, sfail, szfail, spass;
-    uint32_t fill, cull, ccw, points;
+    uint32_t fill, cull, ccw, points, msaa;
     int32_t zbias;
     float zslope;
 };
@@ -215,7 +216,7 @@ struct StateKey {
 StateKey MakeStateKey(const PsoKey& k) {
     return {k.blend,  k.src,   k.dst,    k.op,    k.wmask, k.zen,  k.zwrite, k.zfunc,
             k.sten,   k.sfunc, k.smask,  k.swmask, k.sfail, k.szfail, k.spass, k.fill,
-            k.cull,   k.ccw,   k.topo == uint32_t(Topology::Points), k.zbias, k.zslope};
+            k.cull,   k.ccw,   k.topo == uint32_t(Topology::Points), k.msaa != 0, k.zbias, k.zslope};
 }
 
 struct States {
@@ -284,7 +285,9 @@ private:
     void UploadTarget(Target& t, const Surface& s);
     ComPtr<ID3D11ShaderResourceView> CreatePixelTexture(const std::vector<uint8_t>& px, uint32_t pitch, uint32_t w,
                                                         uint32_t h);
+    uint32_t Samples(uint32_t want);
     ID3D11ShaderResourceView* Feedback(Target& t);
+    Readable ReadableResource(Target& t);
     float TargetScale() const;  // host pixels per console pixel of the bound target
 
     // Draw, in call order, each callee right after its caller
@@ -341,15 +344,15 @@ private:
         uint32_t dst_points;
         float kx = 1, ky = 1;  // Copy's src_kx, src_ky
     };
-    void CopyByDraw(const Target& src_t, Target& dst_t, const CopyList& l);
-    void CopyByRegion(const Target& src_t, Target& dst_t, const CopyList& l);
+    void CopyByDraw(const Target& src_t, const Readable& src, Target& dst_t, const CopyList& l);
+    void CopyByRegion(const Target& src_t, const Readable& src, Target& dst_t, const CopyList& l);
 
     // Present, in call order, each callee right after its caller
     void FinishCapture(const Surface& front);
     void ResizeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t);
-    void BlitFrame(Target& t);
+    void BlitFrame(ID3D11ShaderResourceView* src);
     void RenderUi();
     void PollLate();
     void ReleaseOldTextures();
@@ -433,6 +436,8 @@ private:
     uint32_t guest_w_ = 640;
     uint32_t guest_h_ = 480;
     float scale_ = 1.0f;
+    uint32_t msaa_ = 1;      // samples the screen sized targets take
+    uint32_t msaa_set_ = 0;  // app::RdrSettings::msaa they came from
 
     ComPtr<ID3D11Texture2D> lut_;
     ComPtr<ID3D11ShaderResourceView> lut_srv_;
@@ -504,6 +509,8 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     CreatePassStates();
     ready_ = ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
     scale_ = app::RenderScale(guest_h_);
+    msaa_set_ = app::Rdr().msaa;
+    msaa_ = Samples(msaa_set_);
     texturedumper::Update();
     LOGI("d3d11: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
@@ -820,18 +827,23 @@ bool D3D11Backend::CreateTargetResource(Target& t) {
     t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
     D3D11_TEXTURE2D_DESC td = Texture2DDesc(t.depth ? kDepthTypeless : t.fmt, t.w, t.h);
     td.BindFlags |= t.depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET;
+    // the scene, its depth and the colour surfaces drawn with that depth; the game's own maps stay as they are
+    bool screen = t.gw == guest_w_ && t.gh == guest_h_;
+    t.samples = screen ? msaa_ : 1;
+    td.SampleDesc.Count = t.samples;
     return SUCCEEDED(dev_->CreateTexture2D(&td, nullptr, &t.res));
 }
 
 // the target's views, cleared as a new Direct3D 12 target starts
 bool D3D11Backend::CreateTargetViews(Target& t) {
+    bool ms = t.samples > 1;
     D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sv.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
     sv.Texture2D.MipLevels = 1;
     if (t.depth) {
         D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
         dv.Format = kDepthFormat;
-        dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        dv.ViewDimension = ms ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
         if (FAILED(dev_->CreateDepthStencilView(t.res.Get(), &dv, &t.dsv))) return false;
         sv.Format = kDepthRead;
         ctx_->ClearDepthStencilView(t.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, kDepthFar, 0);
@@ -905,15 +917,41 @@ void D3D11Backend::UploadTarget(Target& t, const Surface& s) {
     t.sig = MemSig(t.data, t.bytes);
 }
 
-// a copy of the target to read while drawing to it
+// the sample count the adapter has for the scene's formats, the one asked for or the next under it
+uint32_t D3D11Backend::Samples(uint32_t want) {
+    uint32_t n = std::clamp(want, 1u, 8u);
+    auto has = [&](DXGI_FORMAT f) {
+        UINT levels = 0;
+        return SUCCEEDED(dev_->CheckMultisampleQualityLevels(f, n, &levels)) && levels;
+    };
+    while (n > 1 && !(has(kBgra) && has(kDepthFormat))) n--;
+    LOGI("d3d11: MSAA %ux (asked %u)", n, want);
+    return n;
+}
+
+// a single sample copy of the target to read: while drawing to it, or resolved when it is multisampled
 ID3D11ShaderResourceView* D3D11Backend::Feedback(Target& t) {
     if (!t.fb) {
         D3D11_TEXTURE2D_DESC td = Texture2DDesc(t.fmt, t.w, t.h);
         if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.fb))) return nullptr;
         dev_->CreateShaderResourceView(t.fb.Get(), nullptr, &t.fb_srv);
     }
-    ctx_->CopyResource(t.fb.Get(), t.res.Get());
+    if (t.samples > 1) ctx_->ResolveSubresource(t.fb.Get(), 0, t.res.Get(), 0, t.fmt);
+    else ctx_->CopyResource(t.fb.Get(), t.res.Get());
     return t.fb_srv.Get();
+}
+
+// what a read of a target takes: the target itself, or a multisampled one's resolved copy, resolved again only after
+// a write
+Readable D3D11Backend::ReadableResource(Target& t) {
+    if (t.samples == 1) return {t.res.Get(), t.srv.Get()};
+    if (t.depth) {
+        LOG_FIRST(4, "d3d11: multisampled depth %08X read, left out", t.data);
+        return {nullptr, nullptr};
+    }
+    if (!t.resolved && !Feedback(t)) return {nullptr, nullptr};
+    t.resolved = true;
+    return {t.fb.Get(), t.fb_srv.Get()};
 }
 
 float D3D11Backend::TargetScale() const {
@@ -923,6 +961,7 @@ float D3D11Backend::TargetScale() const {
 }
 
 constexpr uint64_t kDepthCopyKey = ~0ull;  // DepthCopy's shaders in passes_
+constexpr uint64_t kDepthCopyMsKey = ~1ull;  // the same from a multisampled source
 
 // a depth buffer drawn as colour into another depth buffer's memory: copied as depth
 bool D3D11Backend::DepthCopy(const State& s) {
@@ -937,10 +976,12 @@ bool D3D11Backend::DepthCopy(const State& s) {
     auto di = targets_.find(SizedTargetKey(mem::VirtualFromPhysical(s.rt.data), true, gw, gh));
     auto si = targets_.find(SizedTargetKey(d.data, true, d.width, d.height));
     if (di == targets_.end() || si == targets_.end() || di == si) return false;
-    const Pass* pass = EnsurePass(kDepthCopyKey, kDepthHlsl, "vs", "psmain");
-    if (!pass) return false;
     Target& dst = di->second;
     Target& src = si->second;
+    bool ms = src.samples > 1;
+    const char* hlsl = ms ? kDepthMsHlsl : kDepthHlsl;
+    const Pass* pass = EnsurePass(ms ? kDepthCopyMsKey : kDepthCopyKey, hlsl, "vs", "psmain");
+    if (!pass) return false;
     if (cap_.file) fprintf(cap_.file, "%04u depth copy %08X to %08X\n", cap_.i++, src.data, dst.data);
     ctx_->OMSetRenderTargets(0, nullptr, dst.dsv.Get());
     bound_rt_ = bound_ds_ = nullptr;
@@ -958,7 +999,7 @@ bool D3D11Backend::DepthCopy(const State& s) {
 bool D3D11Backend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
-    if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
+    if (rt && ds && (rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
         if (LatchTargetWrite(*rt)) UploadTarget(*rt, s.rt);
@@ -1043,7 +1084,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int st
     // the console reads the pixels it is about to overwrite: give the draw a copy
     if (feedback) return Feedback(t);
     if (t.depth) info.shadow = ShadowDepthKind(d.format);
-    return t.srv.Get();
+    return ReadableResource(t).srv;
 }
 
 bool SameTexture(const Tex& tx, const TextureDesc& d) {
@@ -1252,6 +1293,8 @@ void D3D11Backend::BuildPipelineKey(const State& s, const Assembled& a, uint64_t
     k.has_rt = bound_rt_ != nullptr;
     k.has_ds = bound_ds_ != nullptr;
     k.rtfmt = bound_rt_ ? bound_rt_->fmt : 0;
+    uint32_t samples = bound_rt_ ? bound_rt_->samples : bound_ds_->samples;
+    k.msaa = samples > 1 ? samples : 0;
     KeyBlend(s, k);
     if (k.has_ds) KeyDepthStencil(s, a, bound_ds_, k);
     KeyRasterizer(s, a, k);
@@ -1332,6 +1375,7 @@ const States& D3D11Backend::EnsureStates(const PsoKey& k) {
     rd.SlopeScaledDepthBias = k.zslope;
     rd.DepthClipEnable = TRUE;
     rd.ScissorEnable = TRUE;
+    rd.MultisampleEnable = k.msaa != 0;
     dev_->CreateRasterizerState(&rd, &st.raster);
     return st;
 }
@@ -1587,11 +1631,12 @@ void D3D11Backend::EndCountedDraw(uint32_t query) {
     counted_.push_back({query, SamplesPerPixel()});
 }
 
-// the console counts its own pixels: the bound target's scale comes out
+// the console counts its own pixels: the bound target's scale and multisampling come out
 float D3D11Backend::SamplesPerPixel() const {
     const Target* t = bound_rt_ ? bound_rt_ : bound_ds_;
     if (!t || !t->gw || !t->gh) return 1;
-    return float(t->w) * float(t->h) / (float(t->gw) * float(t->gh));
+    float area = float(t->w) * float(t->h) / (float(t->gw) * float(t->gh));
+    return area * float(t->samples);
 }
 
 // reports whose queries the GPU has finished, in order, written as the console's GPU writes them: time, count, then 0
@@ -1722,7 +1767,7 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
 }
 
 // one Blit per rect: for formats or scales that differ
-void D3D11Backend::CopyByDraw(const Target& src_t, Target& dst_t, const CopyList& l) {
+void D3D11Backend::CopyByDraw(const Target& src_t, const Readable& src, Target& dst_t, const CopyList& l) {
     ID3D11RenderTargetView* rtv = dst_t.rtv.Get();
     ctx_->OMSetRenderTargets(1, &rtv, nullptr);
     float gw = src_t.gw * l.kx, gh = src_t.gh * l.ky;  // the source in the guest pixels the rects use
@@ -1746,7 +1791,7 @@ void D3D11Backend::CopyByDraw(const Target& src_t, Target& dst_t, const CopyList
         ctx_->RSSetScissorRects(1, &scissor);
         float uv[4] = {r.x0 / gw, r.y0 / gh, (r.x1 - r.x0) / gw, (r.y1 - r.y0) / gh};
         uint32_t taps = uint32_t(std::ceil(std::max(src_scale / dst_scale, 1.0f) - kTapsSlack));
-        Blit(src_t.srv.Get(), uv, {.alpha = true, .taps = taps, .mul = 1 / dst_t.range, .rtv = dst_t.fmt});
+        Blit(src.srv, uv, {.alpha = true, .taps = taps, .mul = 1 / dst_t.range, .rtv = dst_t.fmt});
     }
     dst_t.drawn = true;
     dst_t.resolved = false;
@@ -1754,7 +1799,7 @@ void D3D11Backend::CopyByDraw(const Target& src_t, Target& dst_t, const CopyList
 }
 
 // one CopySubresourceRegion per rect, clamped to both targets
-void D3D11Backend::CopyByRegion(const Target& src_t, Target& dst_t, const CopyList& l) {
+void D3D11Backend::CopyByRegion(const Target& src_t, const Readable& src, Target& dst_t, const CopyList& l) {
     float dst_scale = float(dst_t.w) / dst_t.gw;
     bool listed = l.count && l.src_rects;
     uint32_t n = listed ? l.count : 1;
@@ -1779,7 +1824,7 @@ void D3D11Backend::CopyByRegion(const Target& src_t, Target& dst_t, const CopyLi
         if (b.right <= b.left || b.bottom <= b.top || dx >= dst_t.w || dy >= dst_t.h) continue;
         b.right = std::min<UINT>(b.right, b.left + dst_t.w - dx);
         b.bottom = std::min<UINT>(b.bottom, b.top + dst_t.h - dy);
-        ctx_->CopySubresourceRegion(dst_t.res.Get(), 0, dx, dy, 0, src_t.res.Get(), 0, &b);
+        ctx_->CopySubresourceRegion(dst_t.res.Get(), 0, dx, dy, 0, src.res, 0, &b);
     }
     dst_t.drawn = true;
     dst_t.resolved = false;
@@ -1808,13 +1853,15 @@ void D3D11Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
     }
     Target* dst_t = EnsureTarget(dst, false);
     if (!dst_t || src_t == dst_t) return;
+    Readable src_r = ReadableResource(*src_t);
+    if (!src_r.res) return;
     CopyList l{.count = count, .src_rects = src_rects, .dst_points = dst_points, .kx = src_kx, .ky = src_ky};
-    if (src_t->fmt != dst_t->fmt || src_kx != 1 || src_ky != 1) {
-        // formats or scales differ: drawn across
-        CopyByDraw(*src_t, *dst_t, l);
+    if (src_t->fmt != dst_t->fmt || dst_t->samples > 1 || src_kx != 1 || src_ky != 1) {
+        // formats or scales differ, or the samples of a multisampled target have to be written: drawn across
+        CopyByDraw(*src_t, src_r, *dst_t, l);
         return;
     }
-    CopyByRegion(*src_t, *dst_t, l);
+    CopyByRegion(*src_t, src_r, *dst_t, l);
     if (cap_.file) {
         char name[32];
         snprintf(name, sizeof(name), "%04u_copy_%08X", cap_.i, dst_t->data);
@@ -1874,7 +1921,7 @@ void D3D11Backend::UploadGammaRamp() {
     ctx_->UpdateSubresource(lut_.Get(), 0, nullptr, bgra, kRampBytes, 0);
 }
 
-void D3D11Backend::BlitFrame(Target& t) {
+void D3D11Backend::BlitFrame(ID3D11ShaderResourceView* src) {
     // the output's own shape, 4:3 in the middle of a narrower one
     float aspect = app::OutputAspect();
     float w = float(bb_w_);
@@ -1888,7 +1935,7 @@ void D3D11Backend::BlitFrame(Target& t) {
     ctx_->RSSetScissorRects(1, &scissor);
     uint32_t mode = std::min(app::Rdr().colour_blind, 3u);
     std::array<float, 9> colour = mode ? ColourBlindMatrix(mode) : std::array<float, 9>{};
-    Blit(t.srv.Get(), uv, {.gamma = gamma_, .colour = mode ? colour.data() : nullptr});
+    Blit(src, uv, {.gamma = gamma_, .colour = mode ? colour.data() : nullptr});
 }
 
 void D3D11Backend::RenderUi() {
@@ -1907,7 +1954,8 @@ void D3D11Backend::DrawFrame(Target* t) {
     ID3D11RenderTargetView* bb = bb_rtv_.Get();
     ctx_->OMSetRenderTargets(1, &bb, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
-    if (t) BlitFrame(*t);
+    ID3D11ShaderResourceView* shown = t ? ReadableResource(*t).srv : nullptr;
+    if (shown) BlitFrame(shown);
     RenderUi();
     constants_held_ = false;
 }
@@ -1970,18 +2018,26 @@ void D3D11Backend::Present(const Surface& front) {
 void D3D11Backend::ApplySettings() {
     if (texturedumper::Update()) pack_textures_.clear();
     float want = app::RenderScale(guest_h_);
-    if (std::fabs(want - scale_) <= 1e-4f) return;
+    uint32_t msaa = msaa_;
+    if (app::Rdr().msaa != msaa_set_) {
+        msaa_set_ = app::Rdr().msaa;
+        msaa = Samples(msaa_set_);
+    }
+    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_) return;
+    msaa_ = msaa;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     targets_.clear();
     scale_ = want;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
-// the target shrunk with o when it is not guest sized BGRA; res null on failure
+// the target made readable, then shrunk with o when it is not guest sized BGRA; res null on failure
 D3D11Backend::CopySource D3D11Backend::PrepareCopySource(Target& t, const ShrinkOptions& o) {
-    CopySource out{t.res.Get(), nullptr};
+    Readable r = ReadableResource(t);
+    CopySource out{r.res, nullptr};
+    if (!r.res) return out;
     if (t.w != t.gw || t.h != t.gh || t.fmt != kBgra) {
-        out.down = Shrink(t.srv.Get(), t.gw, t.gh, o);
+        out.down = Shrink(r.srv, t.gw, t.gh, o);
         out.res = out.down.Get();
     }
     return out;
@@ -2147,7 +2203,8 @@ void D3D11Backend::CapSave(ID3D11ShaderResourceView* srv, uint32_t w, uint32_t h
 }
 
 void D3D11Backend::CapSave(Target& t, const char* name) {
-    CapSave(t.srv.Get(), t.gw, t.gh, t.depth ? 1 : t.range, name);
+    Readable r = ReadableResource(t);
+    if (r.srv) CapSave(r.srv, t.gw, t.gh, t.depth ? 1 : t.range, name);
 }
 
 // the frame moves to another target: save the one it leaves
