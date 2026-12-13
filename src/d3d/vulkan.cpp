@@ -98,6 +98,7 @@ VkFormat Vk(DXGI_FORMAT f) {
         case DXGI_FORMAT_R16G16B16A16_SINT: return VK_FORMAT_R16G16B16A16_SINT;
         case DXGI_FORMAT_R10G10B10A2_UNORM: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         case DXGI_FORMAT_R16G16B16A16_UNORM: return VK_FORMAT_R16G16B16A16_UNORM;
+        case DXGI_FORMAT_R16G16_FLOAT: return VK_FORMAT_R16G16_SFLOAT;
         default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -451,6 +452,7 @@ struct PassKey {
     bool over = false;  // premultiplied colour over the target, which keeps its alpha
     VkColorComponentFlags mask = kAllChannels;
     uint32_t samples = 1;
+    bool multiply = false;  // the colour times the target's, its alpha kept
 };
 
 // a full screen pass of the renderer's own, a pass_hlsl.h source with a vs, into out over the scissor; in: t0 to t3,
@@ -461,6 +463,7 @@ struct PostPass {
     Image* out;
     Image* in[kStages] = {};
     RECT scissor{};  // empty for all of out
+    bool multiply = false;  // into out's colour, its alpha kept
 };
 
 // Shrink's settings past the source and the size
@@ -666,6 +669,11 @@ private:
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void DrawGeometry(const Assembled& a);
 
+    // ambient occlusion over the scene, Occlusion then its steps in call order
+    void Occlusion(const State& s, const float p[xdk::kOcclusionParams]);
+    bool EnsureAoTargets(uint32_t w, uint32_t h);
+    void DrawOcclusionPasses(Target& rt, Target& ds, float (&c)[20], const RECT& rect, bool gtao);
+
     // visibility tests
     uint32_t BeginCountedDraw(const State& s);
     void EndCountedDraw(uint32_t query);
@@ -811,6 +819,7 @@ private:
     uint32_t contrast_set_ = 50;  // the contrast setting the lookup holds
     Image smaa_[kSmaaTargets];
     Image smaa_lut_[2];  // area, search
+    Image ao_[2];  // ambient occlusion: the raw pass and its first blur, each with view z beside it
 
     std::unordered_map<uint64_t, ComPtr<ID3DBlob>> blobs_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
@@ -965,6 +974,7 @@ VulkanBackend::~VulkanBackend() {
         for (Image& i : out_) DestroyImage(i);
         for (Image& i : smaa_) DestroyImage(i);
         for (Image& i : smaa_lut_) DestroyImage(i);
+        for (Image& i : ao_) DestroyImage(i);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
         vkDestroyPipelineLayout(device_, layout_, nullptr);
         vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
@@ -1709,7 +1719,8 @@ uint64_t PassHash(const PassKey& k) {
     uint64_t h = Hash(&k.hlsl, sizeof(k.hlsl));
     h = Hash(k.vs, std::strlen(k.vs), h);
     h = Hash(k.ps, std::strlen(k.ps), h);
-    const uint32_t tail[4] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.mask), k.samples};
+    const uint32_t tail[5] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.mask), k.samples,
+                              uint32_t(k.multiply)};
     return Hash(tail, sizeof(tail), h);
 }
 
@@ -1737,6 +1748,13 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const PassKey& k) {
         blend.blendEnable = VK_TRUE;
         blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    }
+    if (k.multiply) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     }
@@ -1801,7 +1819,7 @@ bool VulkanBackend::CreatePostImage(Image& out, DXGI_FORMAT f, uint32_t w, uint3
 bool VulkanBackend::DrawPostPass(const PostPass& pass, const float* p, size_t n) {
     Image& out = *pass.out;
     VkPipeline pipeline = EnsurePassPipeline({pass.hlsl, "vs", pass.entry, out.format, false, kAllChannels,
-                                              out.samples});
+                                              out.samples, pass.multiply});
     if (!pipeline) return false;
     VkImageView views[kStages] = {};
     for (uint32_t i = 0; i < kStages; i++) {
@@ -2685,6 +2703,57 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     EndCountedDraw(query);
 }
 
+// kAoHlsl over multisampled depth
+const char* AoMsHlsl() {
+    static const std::string text = std::string("#define MS 1\n") + kAoHlsl;
+    return text.c_str();
+}
+
+// over the frame's own scene only, views drawn to smaller targets are left
+void VulkanBackend::Occlusion(const State& s, const float p[xdk::kOcclusionParams]) {
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || rt->range != 1) return;
+    if (ds->w != rt->w || ds->h != rt->h || ds->samples != rt->samples) return;
+    const Viewport& v = s.viewport;
+    float zr = v.max_z - v.min_z;
+    RECT rect = ScaledViewportRect(v, *rt);
+    if (rect.right <= rect.left || rect.bottom <= rect.top || zr <= 0) return;
+    if (!EnsureAoTargets(rt->w, rt->h)) return;
+    float c[20];
+    FillOcclusionConstants(v, p, rect, c);
+    DrawOcclusionPasses(*rt, *ds, c, rect, p[9] != 0);
+}
+
+bool VulkanBackend::EnsureAoTargets(uint32_t w, uint32_t h) {
+    if (ao_[1].image && ao_[1].w == w && ao_[1].h == h) return true;
+    for (Image& t : ao_) {
+        if (!CreatePostImage(t, kAoFormat, w, h)) return false;
+    }
+    LOGR("vulkan: ambient occlusion %ux%u", w, h);
+    return true;
+}
+
+// occlusion from ds's depth, blurred across, then blurred down and multiplied into rt; c: kAoHlsl's constants
+void VulkanBackend::DrawOcclusionPasses(Target& rt, Target& ds, float (&c)[20], const RECT& rect, bool gtao) {
+    const char* hlsl = ds.samples > 1 ? AoMsHlsl() : kAoHlsl;
+    PostPass occlusion{.hlsl = hlsl, .entry = gtao ? "gtao" : "occlusion", .out = &ao_[0], .in = {&ds.img},
+                       .scissor = rect};
+    if (!DrawPostPass(occlusion, c, std::size(c))) return;
+    // kAoHlsl's opt.zw: each pass's blur step
+    c[14] = 1;
+    PostPass blur{.hlsl = kAoHlsl, .entry = "occlusion_blur", .out = &ao_[1], .in = {nullptr, &ao_[0]},
+                  .scissor = rect};
+    if (!DrawPostPass(blur, c, std::size(c))) return;
+    c[14] = 0;
+    c[15] = 1;
+    // the alpha the game's blends read stays
+    PostPass apply{.hlsl = kAoHlsl, .entry = "occlusion_apply", .out = &rt.img, .in = {nullptr, &ao_[1]},
+                   .scissor = rect, .multiply = true};
+    DrawPostPass(apply, c, std::size(c));
+    rt.drawn = true;
+}
+
 // a draw while the title counts visible pixels gets an occlusion query of its own, kNoQuery otherwise; a query
 // the GPU has not run since its last use leaves the draw uncounted
 uint32_t VulkanBackend::BeginCountedDraw(const State& s) {
@@ -2804,8 +2873,12 @@ void VulkanBackend::ClearChannels(Target& t, const float col[4], uint8_t mask, c
 void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                           float z, uint32_t stencil) {
     PerfScope perf_clear{g_perf.clear};
-    // ambient occlusion's parameters, not drawn by this renderer
-    if (flags & xdk::kClearOcclusion) return;
+    if (flags & xdk::kClearOcclusion) {
+        float p[xdk::kOcclusionParams];
+        std::memcpy(p, rects, sizeof(p));
+        Occlusion(s, p);
+        return;
+    }
     if (cap_.file) {
         CapStep(s.rt);
         fprintf(cap_.file, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_.i++, s.rt.data, s.zs.data,
