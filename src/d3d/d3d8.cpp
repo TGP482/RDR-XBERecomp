@@ -342,7 +342,9 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
     }
     if (!g_backend) {
         app::Renderer renderer = gpu::Renderer(app::Get().renderer);
-        g_backend = gpu::CreateRenderer(renderer);
+        // the threaded backend keeps the size for a renderer swapped in later
+        if (kRenderThread) g_backend = gpu::CreateThreadedBackend(gpu::CreateRenderer(renderer), renderer);
+        else g_backend = gpu::CreateRenderer(renderer);
         if (!g_backend->Init(w, h)) {
             LOGE("d3d: renderer init failed");
             wchar_t text[160];
@@ -354,7 +356,6 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
             MessageBoxW(nullptr, text, app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
             kernel::Shutdown(1);
         }
-        if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
     }
     ApplyViewport({0, 0, w, h, 0.0f, 1.0f});
     SetDev(kDevRenderTarget, g_buffers[1]);

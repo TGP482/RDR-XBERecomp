@@ -28,6 +28,7 @@
 #include "app/translations.h"
 #include "audio/audio.h"
 #include "core/input.h"
+#include "gpu/backend.h"
 #include "kernel/kernel.h"
 #include "xdk/hle.h"
 
@@ -42,6 +43,8 @@ const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
 constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 const char* const kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
 const char* const kAoNames[] = {"OFF", "SSAO", "GTAO"};
+constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11};
+const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11"};
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, 360, kFpsCapRefresh, 0};
 // in DisplayMode order
 const char* const kDisplayModeNames[] = {"FULLSCREEN", "BORDERLESS", "WINDOWED"};
@@ -76,6 +79,7 @@ enum class RowId {
     Letterbox,
     ColourBlind,
     Contrast,
+    Renderer,
     Aniso,
     AmbientOcclusion,
     Msaa,
@@ -136,6 +140,7 @@ constexpr Row kSettingsRows[] = {
     {RowId::ColourBlind, "COLOUR BLIND MODE"},
     {RowId::Contrast, "CONTRAST"},
     {RowId::Heading, "GRAPHICS"},
+    {RowId::Renderer, "RENDERER"},
     {RowId::AmbientOcclusion, "AMBIENT OCCLUSION"},
     {RowId::Msaa, "MSAA"},
     {RowId::Smaa, "SMAA"},
@@ -530,8 +535,18 @@ void StepPlayer(int player, int step) {
     }
 }
 
+// Direct3D 12 needs a feature level 11_0 device on the dedicated GPU; asked once
+bool D3D12Offered() {
+    static const bool supported = gpu::D3D12Supported();
+    return supported;
+}
+
+// the setting's renderer in kRenderers, the one the game swaps to at its next frame
+int RendererIndex(const Settings& s) { return gpu::Renderer(s.renderer) == Renderer::D3D11 ? 1 : 0; }
+
 void Step(RowId id, int step, Settings& s) {
     if (id == RowId::HdrOutput && !HdrDisplay()) return;
+    if (id == RowId::Renderer && !D3D12Offered()) return;
     if (int player = PlayerOf(id); player >= 0) {
         StepPlayer(player, step);
         return;
@@ -549,6 +564,11 @@ void Step(RowId id, int step, Settings& s) {
         case RowId::RenderResolution: s.render_percent = StepRenderPercent(s.render_percent, step); break;
         case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
+        case RowId::Renderer: {
+            int i = Wrap(RendererIndex(s), step, int(std::size(kRenderers)));
+            s.renderer = kRenderers[i];
+            break;
+        }
         case RowId::AmbientOcclusion: StepName(Rdr().ambient_occlusion, kAoNames, step); break;
         case RowId::Msaa: StepTable(kMsaaValues, Rdr().msaa, step); break;
         case RowId::DumpFormat: s.texture_dump_format = uint32_t(Wrap(int(s.texture_dump_format), step, 2)); break;
@@ -619,6 +639,7 @@ std::string Text(RowId id, Settings& s) {
         case RowId::RenderResolution: return RenderText(s);
         case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
         case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
+        case RowId::Renderer: return kRendererNames[RendererIndex(s)];
         case RowId::AmbientOcclusion: return NameText(Rdr().ambient_occlusion, kAoNames);
         case RowId::Msaa: return kMsaaNames[NearestIndex(kMsaaValues, Rdr().msaa)];
         case RowId::DumpFormat: return kDumpFormatNames[std::min(s.texture_dump_format, 1u)];
@@ -741,6 +762,7 @@ void RestoreDefaults(int page) {
 // shown dimmed and left as it is
 bool Greyed(RowId id) {
     if (id == RowId::HdrOutput) return !HdrDisplay();
+    if (id == RowId::Renderer) return !D3D12Offered();
     return id == RowId::DumpFormat && !Get().dump_textures;
 }
 

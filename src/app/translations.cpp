@@ -57,6 +57,7 @@ constexpr Entry kEntries[] = {
     {"LETTERBOX", {u"Bandes noires", u"Letterbox", u"Bande nere", u"Bandas negras"}},
     {"COLOUR BLIND MODE", {u"Mode daltonien", u"Farbenblindmodus", u"Modalità daltonici", u"Modo daltónico"}},
     {"CONTRAST", {u"Contraste", u"Kontrast", u"Contrasto", u"Contraste"}},
+    {"RENDERER", {u"Moteur de rendu", u"Renderer", u"Renderer", u"Renderizador"}},
     {"AMBIENT OCCLUSION", {u"Occlusion ambiante", u"Ambient Occlusion", u"Occlusione ambientale", u"Oclusión ambiental"}},
     {"ANISOTROPIC FILTERING", {u"Filtrage anisotropique", u"Anisotropische Filterung", u"Filtro anisotropico", u"Filtro anisotrópico"}},
     {"SCREEN BLUR", {u"Flou de l'écran", u"Bildschirmunschärfe", u"Sfocatura dello schermo", u"Desenfoque de pantalla"}},
