@@ -270,6 +270,7 @@ RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
 RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
 
 // shaders and pipeline keys
+std::string PickHlsl(const PixelKey& k, int stage);  // gpu/shaders.cpp
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count);
 void EnsureProgramHash(const State& s);
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh);

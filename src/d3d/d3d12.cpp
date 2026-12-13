@@ -53,8 +53,6 @@ using Microsoft::WRL::ComPtr;
 
 namespace gpu {
 
-std::string PickHlsl(const PixelKey& k, int stage);  // gpu/shaders.cpp
-
 namespace {
 
 constexpr int kFrames = 3;
@@ -74,12 +72,6 @@ constexpr uint32_t kPickRtv = kAoRtv + 2;
 constexpr uint32_t kPostRtvs = kPickRtv + 1;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
-
-// the cursor pick: the texture, the cursor over the window, then the coordinates read back (u, v bits), 0 for none
-std::atomic<uint32_t> g_pick_texture{0};
-std::atomic<float> g_pick_x{0};
-std::atomic<float> g_pick_y{0};
-std::atomic<uint64_t> g_picked{0};
 
 D3D12_BLEND Blend(uint32_t v, bool alpha) {
     switch (v) {

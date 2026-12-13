@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -35,6 +36,7 @@
 #include "core/log.h"
 #include "d3d/dirty_marks.h"
 #include "d3d/occlusion.h"
+#include "d3d/pick.h"
 #include "gpu/backend_common.h"
 #include "gpu/smaa_textures.h"
 #include "gpu/texturedumper.h"
@@ -55,6 +57,7 @@ constexpr size_t kStateObjectsMax = 4000;  // Direct3D 11 keeps at most 4096 of 
 constexpr UINT kPassConstantBytes = 256;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
+constexpr uint32_t kPickCopies = 3;  // cursor pick read backs in flight, one a frame
 constexpr float kLodBiasMin = -16.0f;  // D3D11_MIP_LOD_BIAS_MIN and MAX
 constexpr float kLodBiasMax = 15.99f;
 
@@ -357,6 +360,12 @@ private:
     void DrawOcclusionPasses(Target& rt, Target& ds, const AoFrame& f);
     bool DrawAoPass(const AoFrame& f, const AoPass& pass);
 
+    // the cursor pick
+    int PickStage(const State& s);
+    void DrawPick(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk, PsoKey k);
+    bool EnsurePickTarget(uint32_t w, uint32_t h);
+    void ReadPick();
+
     // visibility tests
     uint32_t BeginCountedDraw(const State& s);
     void EndCountedDraw(uint32_t query);
@@ -510,6 +519,12 @@ private:
     ComPtr<ID3D11ShaderResourceView> smaa_lut_[2];  // area, search
     DXGI_FORMAT smaa_fmt_ = DXGI_FORMAT_UNKNOWN;
     PostTexture ao_[2];  // ambient occlusion: the raw pass and its first blur, each with view z beside it
+    // the cursor pick: draws reading the picked texture also write where they read it, cleared once a frame
+    PostTexture pick_;
+    uint64_t pick_frame_ = UINT64_MAX;
+    ComPtr<ID3D11Texture2D> pick_rb_[kPickCopies];
+    ComPtr<ID3D11Query> pick_done_[kPickCopies];
+    bool pick_pending_[kPickCopies] = {};
     uint8_t ramp_[768] = {};
     bool ramp_dirty_ = false;
     bool gamma_ = false;
@@ -1700,6 +1715,99 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     uint32_t query = BeginCountedDraw(s);
     DrawGeometry(a);
     EndCountedDraw(query);
+    if (g_pick_texture) DrawPick(s, a, sh, pk, k);
+}
+
+// the stage reading the picked texture's pixels, through any texture made over them; -1 for none
+int D3D11Backend::PickStage(const State& s) {
+    TextureDesc picked;
+    if (!Describe(g_pick_texture, picked)) return -1;
+    for (int i = 0; i < 4; i++) {
+        TextureDesc d;
+        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d) && d.data == picked.data) return i;
+    }
+    return -1;
+}
+
+// the draw again into pick_, writing the picked texture's coordinates; the next draw binds its own targets again
+void D3D11Backend::DrawPick(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk, PsoKey k) {
+    int stage = PickStage(s);
+    bool points = a.topology == Topology::Points;
+    if (stage < 0 || sh.quad || points || !bound_rt_ || !EnsurePickTarget(bound_rt_->w, bound_rt_->h)) return;
+    uint64_t ph;
+    ID3DBlob* ps = Compile(PickHlsl(pk, stage), "main", "ps_5_0", ph);
+    if (!ps) return;
+    k.ps = ph;
+    k.has_rt = 1;
+    k.rtfmt = kPickFormat;
+    k.msaa = 0;
+    k.has_ds = 0;
+    k.blend = 0;
+    k.wmask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    k.zen = 0;
+    k.zwrite = 0;
+    k.sten = 0;
+    const Program* prog = EnsureProgram(k, sh.vs_code, ps);
+    if (!prog->vs) return;
+    if (pick_frame_ != presents_) {
+        const float none[4] = {-1, -1, 0, 0};
+        ctx_->ClearRenderTargetView(pick_.rtv.Get(), none);
+        pick_frame_ = presents_;
+    }
+    ID3D11RenderTargetView* rtv = pick_.rtv.Get();
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx_->PSSetShader(prog->ps.Get(), nullptr, 0);
+    ApplyStates(s, k);
+    DrawGeometry(a);
+    bound_rt_ = bound_ds_ = nullptr;
+}
+
+bool D3D11Backend::EnsurePickTarget(uint32_t w, uint32_t h) {
+    if (pick_.res && pick_.w == w && pick_.h == h) return true;
+    if (!CreatePostTexture(pick_, kPickFormat, w, h)) return false;
+    pick_frame_ = UINT64_MAX;
+    return true;
+}
+
+// a slot done on the GPU becomes the pick, then the texel under the cursor goes into it when this frame drew one
+void D3D11Backend::ReadPick() {
+    uint32_t slot = uint32_t(presents_ % kPickCopies);
+    bool done = pick_pending_[slot] &&
+                ctx_->GetData(pick_done_[slot].Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+    if (done) {
+        float uv[2] = {-1, -1};
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ctx_->Map(pick_rb_[slot].Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            std::memcpy(uv, m.pData, sizeof(uv));
+            ctx_->Unmap(pick_rb_[slot].Get(), 0);
+        }
+        bool on = uv[0] >= 0 && uv[1] >= 0;
+        g_picked = on ? uint64_t(std::bit_cast<uint32_t>(uv[0])) << 32 | std::bit_cast<uint32_t>(uv[1]) : 0;
+        pick_pending_[slot] = false;
+    }
+    if (pick_frame_ != presents_) {
+        if (!pick_pending_[slot]) g_picked = 0;
+        return;
+    }
+    if (pick_pending_[slot]) return;
+    if (!pick_rb_[slot]) {
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(kPickFormat, 1, 1);
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &pick_rb_[slot])) ||
+            FAILED(dev_->CreateQuery(&qd, &pick_done_[slot]))) {
+            pick_rb_[slot].Reset();
+            return;
+        }
+    }
+    UINT x = std::min(UINT(std::max(g_pick_x.load(), 0.0f) * float(pick_.w)), pick_.w - 1);
+    UINT y = std::min(UINT(std::max(g_pick_y.load(), 0.0f) * float(pick_.h)), pick_.h - 1);
+    D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+    ctx_->CopySubresourceRegion(pick_rb_[slot].Get(), 0, 0, 0, 0, pick_.res.Get(), 0, &box);
+    ctx_->End(pick_done_[slot].Get());
+    pick_pending_[slot] = true;
 }
 
 void D3D11Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
@@ -2312,6 +2420,7 @@ void D3D11Backend::Present(const Surface& front) {
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_ || contrast_set_ != app::Rdr().contrast) UploadGammaRamp();
     DrawFrame(t);
+    ReadPick();
     bool vsync = app::Get().vsync;
     auto perf_swap = PerfClock::now();
     swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
