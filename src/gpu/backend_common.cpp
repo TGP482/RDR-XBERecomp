@@ -886,6 +886,16 @@ void FillOcclusionConstants(const Viewport& v, const float p[xdk::kOcclusionPara
     std::memcpy(c, k, sizeof(c));
 }
 
+// the SDK's Vulkan renderer is not part of this game: Direct3D 12 stands in for it
+app::Renderer Renderer(app::Renderer setting) {
+    return setting == app::Renderer::D3D11 ? app::Renderer::D3D11 : app::Renderer::D3D12;
+}
+
+std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
+    if (Renderer(setting) == app::Renderer::D3D11) return CreateD3D11Backend();
+    return CreateBackend();
+}
+
 bool D3D12Supported() {
     Microsoft::WRL::ComPtr<IDXGIFactory6> f6;
     Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;

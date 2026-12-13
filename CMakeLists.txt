@@ -26,7 +26,7 @@ list(FILTER XBE_HOST_SOURCES EXCLUDE REGEX "/src/game/")
 # the executable's version and product name
 list(APPEND XBE_HOST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/app/version.rc)
 set_source_files_properties(src/app/version.rc PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/src)
-# the game builds its own Direct3D, renderer, renderer helper, render thread, shader, DirectSound, audio output, input
+# the game builds its own Direct3D, renderers, renderer helper, render thread, shader, DirectSound, audio output, input
 # and game code window copies; the SDK's Direct3D 11 and Vulkan renderers are left out
 list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/(xdk/dsound|xdk/d3d8|gpu/d3d12|gpu/d3d11|gpu/vulkan|gpu/backend_common|gpu/render_thread|gpu/shaders|audio/xaudio2|core/input|app/game_code)\\.cpp$")
 # SDL's headers go to the input, gyro and compiler window code alone (it is linked LINK_ONLY)

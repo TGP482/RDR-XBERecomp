@@ -341,14 +341,17 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
         g_depth = zf ? NewSurface(w, h, zf, zf == 0x30 || zf == 0x31 ? 2 : 4) : 0;  // 0x30 LIN_D16, 0x31 LIN_F16
     }
     if (!g_backend) {
-        g_backend = gpu::CreateBackend();
+        app::Renderer renderer = gpu::Renderer(app::Get().renderer);
+        g_backend = gpu::CreateRenderer(renderer);
         if (!g_backend->Init(w, h)) {
             LOGE("d3d: renderer init failed");
+            wchar_t text[160];
+            swprintf(text, std::size(text),
+                     L"%hs could not be started. Make sure your graphics card supports it and its driver is up to "
+                     L"date.",
+                     app::RendererName(renderer));
             // no owner window: this runs on the title's thread and the window may already be fullscreen over the box
-            MessageBoxW(nullptr,
-                        L"Direct3D 12 could not be started. Make sure your graphics card supports it and its driver "
-                        L"is up to date.",
-                        app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
+            MessageBoxW(nullptr, text, app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
             kernel::Shutdown(1);
         }
         if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
