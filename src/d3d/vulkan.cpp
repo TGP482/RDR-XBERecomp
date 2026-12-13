@@ -31,6 +31,7 @@
 #include "d3d/dirty_marks.h"
 #include "d3d/occlusion.h"
 #include "gpu/backend_common.h"
+#include "gpu/smaa_textures.h"
 #include "gpu/spirv.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
@@ -451,6 +452,16 @@ struct PassKey {
     uint32_t samples = 1;
 };
 
+// a full screen pass of the renderer's own, a pass_hlsl.h source with a vs, into out over the scissor; in: t0 to t3,
+// null reads zero
+struct PostPass {
+    const char* hlsl;
+    const char* entry;
+    Image* out;
+    Image* in[kStages] = {};
+    RECT scissor{};  // empty for all of out
+};
+
 // Shrink's settings past the source and the size
 struct ShrinkOptions {
     uint32_t taps = 1;
@@ -603,6 +614,8 @@ private:
     void DrawFullScreen(VkPipeline p, const void* constants, size_t bytes, const VkImageView views[kStages]);
     void Blit(VkImageView src, const float uvrect[4], const BlitOptions& o = {});
     void ClearImage(Image& img);
+    bool CreatePostImage(Image& out, DXGI_FORMAT f, uint32_t w, uint32_t h);
+    bool DrawPostPass(const PostPass& pass, const float* p, size_t n);
 
     // targets
     uint64_t SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const;
@@ -691,6 +704,19 @@ private:
     void DrawFrame(Target* t, uint32_t index);
     bool EnsureOutTargets();
     void DrawHdr10Frame(Image* shown, Image& bb);
+    Image* ShownFrame(Target& t);
+    // Smaa, then its steps in call order
+    struct SmaaLookup {
+        VkFormat fmt;
+        uint32_t w;
+        uint32_t h;
+        uint32_t bpp;  // bytes per texel
+        const uint8_t* data;
+    };
+    Image* Smaa(Image& src, DXGI_FORMAT fmt);
+    bool EnsureSmaaLookups();
+    bool EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool DrawSmaaPasses(Image& src);
     void BlitFrame(Image& src);
     void RenderUi();
     void PresentImage(uint32_t index);
@@ -781,6 +807,8 @@ private:
     bool ramp_dirty_ = false;
     bool gamma_ = false;
     uint32_t contrast_set_ = 50;  // the contrast setting the lookup holds
+    Image smaa_[kSmaaTargets];
+    Image smaa_lut_[2];  // area, search
 
     std::unordered_map<uint64_t, ComPtr<ID3DBlob>> blobs_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
@@ -933,6 +961,8 @@ VulkanBackend::~VulkanBackend() {
         for (Image& d : dummy_) DestroyImage(d);
         DestroyImage(lut_);
         for (Image& i : out_) DestroyImage(i);
+        for (Image& i : smaa_) DestroyImage(i);
+        for (Image& i : smaa_lut_) DestroyImage(i);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
         vkDestroyPipelineLayout(device_, layout_, nullptr);
         vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
@@ -1757,6 +1787,30 @@ void VulkanBackend::ClearImage(Image& img) {
     VkClearColorValue zero{};
     VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(Cmd(), img.image, kCopyDest, &zero, 1, &all);
+}
+
+// a colour target of the renderer's own; the one it replaces goes with the frame
+bool VulkanBackend::CreatePostImage(Image& out, DXGI_FORMAT f, uint32_t w, uint32_t h) {
+    Retire(out);
+    return CreateImage({Vk(f), w, h, kColorUsage}, out);
+}
+
+// the reads made readable first, as a barrier ends the open instance; false when the pass's pipeline can't be made
+bool VulkanBackend::DrawPostPass(const PostPass& pass, const float* p, size_t n) {
+    Image& out = *pass.out;
+    VkPipeline pipeline = EnsurePassPipeline({pass.hlsl, "vs", pass.entry, out.format, false, kAllChannels,
+                                              out.samples});
+    if (!pipeline) return false;
+    VkImageView views[kStages] = {};
+    for (uint32_t i = 0; i < kStages; i++) {
+        if (!pass.in[i]) continue;
+        Transition(*pass.in[i], kReadOnly);
+        views[i] = pass.in[i]->view;
+    }
+    SetBlitTarget(out);
+    if (pass.scissor.right > pass.scissor.left) SetScissor(pass.scissor);
+    DrawFullScreen(pipeline, p, n * sizeof(float), views);
+    return true;
 }
 
 // a smaller depth surface laid on the depth buffer's memory is a target of its own
@@ -3066,8 +3120,8 @@ bool VulkanBackend::Acquire(VkSemaphore acquired, uint32_t& index) {
 }
 
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
-    // a multisampled frame is resolved before the swap chain image opens
-    Image* shown = t ? ReadableImage(*t) : nullptr;
+    // a multisampled frame is resolved, and SMAA drawn, before the swap chain image opens
+    Image* shown = t ? ShownFrame(*t) : nullptr;
     if (shown) Transition(*shown, kReadOnly);
     Image& bb = swap_images_[index];
     // what the image held is not kept
@@ -3117,6 +3171,75 @@ void VulkanBackend::DrawHdr10Frame(Image* shown, Image& bb) {
     const VkImageView views[kStages] = {out_[0].view, out_[1].view};
     float c[4] = {paper_nits_};
     DrawFullScreen(p, c, sizeof(c), views);
+}
+
+// what the frame shows: the target made readable, SMAA's blend of it when that is on
+Image* VulkanBackend::ShownFrame(Target& t) {
+    Image* shown = ReadableImage(t);
+    if (!shown) return nullptr;
+    Image* smaa = app::Rdr().smaa ? Smaa(*shown, t.fmt) : nullptr;
+    return smaa ? smaa : shown;
+}
+
+Image* VulkanBackend::Smaa(Image& src, DXGI_FORMAT fmt) {
+    if (!EnsureSmaaLookups() || !EnsureSmaaTargets(fmt, src.w, src.h) || !DrawSmaaPasses(src)) return nullptr;
+    return &smaa_[2];
+}
+
+bool VulkanBackend::EnsureSmaaLookups() {
+    // smaa_textures.h: area 160 x 560 in two channels, search 64 x 16 in one
+    constexpr SmaaLookup area{VK_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea};
+    constexpr SmaaLookup search{VK_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch};
+    static_assert(sizeof(kSmaaArea) == area.w * area.h * area.bpp);
+    static_assert(sizeof(kSmaaSearch) == search.w * search.h * search.bpp);
+    if (smaa_lut_[1].image) return true;
+    const SmaaLookup* lookups[2] = {&area, &search};
+    for (int i = 0; i < 2; i++) {
+        const SmaaLookup& l = *lookups[i];
+        uint32_t bytes = l.w * l.h * l.bpp;
+        Alloc a = Upload(bytes, 16);
+        if (!a.cpu || !CreateImage({l.fmt, l.w, l.h, kTextureUsage}, smaa_lut_[i])) {
+            for (Image& lut : smaa_lut_) Retire(lut);
+            return false;
+        }
+        std::memcpy(a.cpu, l.data, bytes);
+        UploadTransition(smaa_lut_[i], kCopyDest);
+        VkBufferImageCopy c{a.offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {l.w, l.h, 1}};
+        vkCmdCopyBufferToImage(CurrentFrame().upload, a.buffer, smaa_lut_[i].image, kCopyDest, 1, &c);
+        UploadTransition(smaa_lut_[i], kReadOnly);
+    }
+    return true;
+}
+
+bool VulkanBackend::EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    if (smaa_[2].image && smaa_[2].w == w && smaa_[2].h == h && smaa_[2].format == Vk(fmt)) return true;
+    const DXGI_FORMAT f[kSmaaTargets] = {kSmaaEdgeFormat, kSmaaWeightFormat, fmt};
+    for (int i = 0; i < int(kSmaaTargets); i++) {
+        if (!CreatePostImage(smaa_[i], f[i], w, h)) {
+            for (Image& t : smaa_) Retire(t);
+            return false;
+        }
+    }
+    LOGR("vulkan: SMAA %ux%u", w, h);
+    return true;
+}
+
+// edges, blend weights, then the blend of src into smaa_[2]
+bool VulkanBackend::DrawSmaaPasses(Image& src) {
+    const float p[4] = {1.0f / float(src.w), 1.0f / float(src.h), float(src.w), float(src.h)};
+    Image* const reads[kSmaaTargets][3] = {
+        {&src, nullptr, nullptr},
+        {&smaa_[0], &smaa_lut_[0], &smaa_lut_[1]},
+        {&src, &smaa_[1], nullptr},
+    };
+    for (int i = 0; i < int(kSmaaTargets); i++) {
+        // edges and weights discard where there is nothing, so they start clear
+        if (i < 2) ClearImage(smaa_[i]);
+        PostPass pass{.hlsl = SmaaSource(i), .entry = kSmaaEntries[i], .out = &smaa_[i],
+                      .in = {reads[i][0], reads[i][1], reads[i][2]}};
+        if (!DrawPostPass(pass, p, std::size(p))) return false;
+    }
+    return true;
 }
 
 void VulkanBackend::BlitFrame(Image& src) {
