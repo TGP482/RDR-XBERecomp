@@ -30,7 +30,7 @@ The latest version of [RDR-XBERecomp](https://github.com/TGP482/RDR-XBERecomp/re
 - **Colour Blind Mode** - Adjusts the colours for protanopia, deuteranopia or tritanopia.
 
 ### Graphics
-- **Renderer** - Choose between DirectX 12 and DirectX 11, which can be switched while the game is running.
+- **Renderer** - Choose between DirectX 12, DirectX 11 and Vulkan, which can be switched while the game is running.
 - **Ambient Occlusion** - Adds screen space ambient occlusion, creating soft contact shadows where surfaces meet. Choose between SSAO and GTAO.
 - **Multisample Antialiasing (MSAA)** - Enables 2x, 4x or 8x MSAA to smooth jagged edges while preserving a sharp image. MSAA does not smooth alpha-tested edges such as fences and foliage.
 - **Subpixel Morphological Antialiasing (SMAA)** - Enables SMAA to smooth jagged edges across the whole frame with a softer image. SMAA also smooths alpha-tested edges such as fences and foliage, and can be combined with MSAA.
@@ -64,7 +64,7 @@ The latest version of [RDR-XBERecomp](https://github.com/TGP482/RDR-XBERecomp/re
 - **CPU** with 2 cores and support for SSE4.2 and POPCNT
   - Intel Nehalem (Intel Core 1st Generation)
   - AMD Bulldozer (AMD FX series)
-- **GPU** with support for Direct3D 11 or Direct3D 12
+- **GPU** with support for Direct3D 11, Direct3D 12 or Vulkan 1.3
   - NVIDIA GeForce GT 630 (Kepler)
   - AMD Radeon HD 7750
   - Intel HD Graphics 510 (Skylake)

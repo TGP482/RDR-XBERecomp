@@ -43,8 +43,8 @@ const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
 constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 const char* const kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
 const char* const kAoNames[] = {"OFF", "SSAO", "GTAO"};
-constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11};
-const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11"};
+constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan};
+const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, 360, kFpsCapRefresh, 0};
 // in DisplayMode order
 const char* const kDisplayModeNames[] = {"FULLSCREEN", "BORDERLESS", "WINDOWED"};
@@ -535,18 +535,26 @@ void StepPlayer(int player, int step) {
     }
 }
 
-// Direct3D 12 needs a feature level 11_0 device on the dedicated GPU; asked once
-bool D3D12Offered() {
-    static const bool supported = gpu::D3D12Supported();
-    return supported;
+// Direct3D 12 needs a feature level 11_0 device on the dedicated GPU, Vulkan a 1.3 one; each asked once
+bool Offered(Renderer r) {
+    static const bool d3d12 = gpu::D3D12Supported();
+    static const bool vulkan = gpu::VulkanSupported();
+    if (r == Renderer::D3D12) return d3d12;
+    return r != Renderer::Vulkan || vulkan;
 }
 
+// Direct3D 11 always starts: the row has a choice when another renderer does too
+bool RendererChoice() { return Offered(Renderer::D3D12) || Offered(Renderer::Vulkan); }
+
 // the setting's renderer in kRenderers, the one the game swaps to at its next frame
-int RendererIndex(const Settings& s) { return gpu::Renderer(s.renderer) == Renderer::D3D11 ? 1 : 0; }
+int RendererIndex(const Settings& s) {
+    auto at = std::find(std::begin(kRenderers), std::end(kRenderers), gpu::Renderer(s.renderer));
+    return int(at - std::begin(kRenderers));
+}
 
 void Step(RowId id, int step, Settings& s) {
     if (id == RowId::HdrOutput && !HdrDisplay()) return;
-    if (id == RowId::Renderer && !D3D12Offered()) return;
+    if (id == RowId::Renderer && !RendererChoice()) return;
     if (int player = PlayerOf(id); player >= 0) {
         StepPlayer(player, step);
         return;
@@ -565,7 +573,11 @@ void Step(RowId id, int step, Settings& s) {
         case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
         case RowId::Renderer: {
-            int i = Wrap(RendererIndex(s), step, int(std::size(kRenderers)));
+            // past the ones this PC can't start
+            int i = RendererIndex(s);
+            do {
+                i = Wrap(i, step, int(std::size(kRenderers)));
+            } while (!Offered(kRenderers[i]));
             s.renderer = kRenderers[i];
             break;
         }
@@ -762,7 +774,7 @@ void RestoreDefaults(int page) {
 // shown dimmed and left as it is
 bool Greyed(RowId id) {
     if (id == RowId::HdrOutput) return !HdrDisplay();
-    if (id == RowId::Renderer) return !D3D12Offered();
+    if (id == RowId::Renderer) return !RendererChoice();
     return id == RowId::DumpFormat && !Get().dump_textures;
 }
 
