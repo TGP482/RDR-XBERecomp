@@ -36,6 +36,7 @@
 #include "d3d/dirty_marks.h"
 #include "d3d/occlusion.h"
 #include "gpu/backend_common.h"
+#include "gpu/smaa_textures.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -230,6 +231,15 @@ struct Samplers {
     ComPtr<ID3D11SamplerState> s[4];
 };
 
+// a target of the renderer's own passes, with both views
+struct PostTexture {
+    ComPtr<ID3D11Texture2D> res;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+
 // a resource and the view shaders read it through
 struct Readable {
     ID3D11Texture2D* res;
@@ -272,6 +282,11 @@ private:
     const Pass* EnsurePass(uint64_t key, const char* hlsl, const char* vs_entry, const char* ps_entry);
     void BindPass(const Pass& pass, const void* constants, size_t bytes);
     void Blit(ID3D11ShaderResourceView* src, const float uvrect[4], const BlitOptions& o = {});
+    // the renderer's own passes, pass_hlsl.h sources with a vs: t0 to t2 read, n floats of p at b1
+    const Pass* EnsurePostPass(const char* hlsl, const char* entry);
+    void DrawPostPass(const Pass& pass, ID3D11RenderTargetView* out, ID3D11ShaderResourceView* const in[3],
+                      const float* p, size_t n);
+    bool CreatePostTexture(PostTexture& t, DXGI_FORMAT f, uint32_t w, uint32_t h);
 
     // targets
     uint64_t SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const;
@@ -352,6 +367,19 @@ private:
     void ResizeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t);
+    ID3D11ShaderResourceView* ShownFrame(Target& t);
+    // Smaa, then its steps in call order
+    struct SmaaLookup {
+        DXGI_FORMAT fmt;
+        uint32_t w;
+        uint32_t h;
+        uint32_t bpp;  // bytes per texel
+        const uint8_t* data;
+    };
+    ID3D11ShaderResourceView* Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool EnsureSmaaLookups();
+    bool EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    void DrawSmaaPasses(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h);
     void BlitFrame(ID3D11ShaderResourceView* src);
     void RenderUi();
     void PollLate();
@@ -441,6 +469,9 @@ private:
 
     ComPtr<ID3D11Texture2D> lut_;
     ComPtr<ID3D11ShaderResourceView> lut_srv_;
+    PostTexture smaa_[kSmaaTargets];
+    ComPtr<ID3D11ShaderResourceView> smaa_lut_[2];  // area, search
+    DXGI_FORMAT smaa_fmt_ = DXGI_FORMAT_UNKNOWN;
     uint8_t ramp_[768] = {};
     bool ramp_dirty_ = false;
     bool gamma_ = false;
@@ -769,6 +800,38 @@ void D3D11Backend::Blit(ID3D11ShaderResourceView* src, const float uvrect[4], co
     BindPass(*pass, c, sizeof(c));
     if (o.over) ctx_->OMSetBlendState(over_blend_.Get(), nullptr, 0xFFFFFFFF);
     ctx_->Draw(3, 0);
+}
+
+// the pass's shaders, kept under its source and entry; null when they can't be made
+const Pass* D3D11Backend::EnsurePostPass(const char* hlsl, const char* entry) {
+    uint64_t key = Hash(entry, std::strlen(entry), uint64_t(uintptr_t(hlsl)));
+    return EnsurePass(key, hlsl, "vs", entry);
+}
+
+// into out over the viewport and scissor the caller set
+void D3D11Backend::DrawPostPass(const Pass& pass, ID3D11RenderTargetView* out, ID3D11ShaderResourceView* const in[3],
+                                const float* p, size_t n) {
+    ctx_->OMSetRenderTargets(1, &out, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    ctx_->PSSetShaderResources(0, 3, in);
+    BindPass(pass, p, n * sizeof(float));
+    ctx_->Draw(3, 0);
+}
+
+// a target with both views; the one it replaces goes
+bool D3D11Backend::CreatePostTexture(PostTexture& t, DXGI_FORMAT f, uint32_t w, uint32_t h) {
+    t = {};
+    D3D11_TEXTURE2D_DESC td = Texture2DDesc(f, w, h);
+    td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.res)) ||
+        FAILED(dev_->CreateRenderTargetView(t.res.Get(), nullptr, &t.rtv)) ||
+        FAILED(dev_->CreateShaderResourceView(t.res.Get(), nullptr, &t.srv))) {
+        t = {};
+        return false;
+    }
+    t.w = w;
+    t.h = h;
+    return true;
 }
 
 // a smaller depth surface laid on the depth buffer's memory is a target of its own
@@ -1921,6 +1984,78 @@ void D3D11Backend::UploadGammaRamp() {
     ctx_->UpdateSubresource(lut_.Get(), 0, nullptr, bgra, kRampBytes, 0);
 }
 
+// what the frame shows: the target made readable, SMAA's blend of it when that is on
+ID3D11ShaderResourceView* D3D11Backend::ShownFrame(Target& t) {
+    ID3D11ShaderResourceView* shown = ReadableResource(t).srv;
+    if (!shown) return nullptr;
+    ID3D11ShaderResourceView* smaa = app::Rdr().smaa ? Smaa(shown, t.fmt, t.w, t.h) : nullptr;
+    return smaa ? smaa : shown;
+}
+
+ID3D11ShaderResourceView* D3D11Backend::Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    if (!EnsureSmaaLookups() || !EnsureSmaaTargets(fmt, w, h)) return nullptr;
+    for (int i = 0; i < int(kSmaaTargets); i++) {
+        if (!EnsurePostPass(SmaaSource(i), kSmaaEntries[i])) return nullptr;
+    }
+    DrawSmaaPasses(src, w, h);
+    return smaa_[2].srv.Get();
+}
+
+bool D3D11Backend::EnsureSmaaLookups() {
+    // smaa_textures.h: area 160 x 560 in two channels, search 64 x 16 in one
+    constexpr SmaaLookup area{DXGI_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea};
+    constexpr SmaaLookup search{DXGI_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch};
+    static_assert(sizeof(kSmaaArea) == area.w * area.h * area.bpp);
+    static_assert(sizeof(kSmaaSearch) == search.w * search.h * search.bpp);
+    if (smaa_lut_[1]) return true;
+    const SmaaLookup* lookups[2] = {&area, &search};
+    for (int i = 0; i < 2; i++) {
+        const SmaaLookup& l = *lookups[i];
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(l.fmt, l.w, l.h);
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        D3D11_SUBRESOURCE_DATA init{l.data, l.w * l.bpp, 0};
+        ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(dev_->CreateTexture2D(&td, &init, &tex)) ||
+            FAILED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &smaa_lut_[i]))) {
+            smaa_lut_[0].Reset();
+            smaa_lut_[1].Reset();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool D3D11Backend::EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    if (smaa_[2].res && smaa_[2].w == w && smaa_[2].h == h && smaa_fmt_ == fmt) return true;
+    const DXGI_FORMAT f[kSmaaTargets] = {kSmaaEdgeFormat, kSmaaWeightFormat, fmt};
+    for (int i = 0; i < int(kSmaaTargets); i++) {
+        if (!CreatePostTexture(smaa_[i], f[i], w, h)) {
+            for (auto& t : smaa_) t = {};
+            return false;
+        }
+    }
+    smaa_fmt_ = fmt;
+    LOGR("d3d11: SMAA %ux%u", w, h);
+    return true;
+}
+
+// edges, blend weights, then the blend of src into smaa_[2]
+void D3D11Backend::DrawSmaaPasses(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h) {
+    const float clear[4] = {};
+    const float p[8] = {1.0f / w, 1.0f / h, float(w), float(h)};
+    ID3D11ShaderResourceView* const reads[kSmaaTargets][3] = {
+        {src, nullptr, nullptr},
+        {smaa_[0].srv.Get(), smaa_lut_[0].Get(), smaa_lut_[1].Get()},
+        {src, smaa_[1].srv.Get(), nullptr},
+    };
+    SetFullViewport(w, h);
+    for (int i = 0; i < int(kSmaaTargets); i++) {
+        // edges and weights discard where there is nothing, so they start clear
+        if (i < 2) ctx_->ClearRenderTargetView(smaa_[i].rtv.Get(), clear);
+        DrawPostPass(*EnsurePostPass(SmaaSource(i), kSmaaEntries[i]), smaa_[i].rtv.Get(), reads[i], p, 8);
+    }
+}
+
 void D3D11Backend::BlitFrame(ID3D11ShaderResourceView* src) {
     // the output's own shape, 4:3 in the middle of a narrower one
     float aspect = app::OutputAspect();
@@ -1949,12 +2084,12 @@ void D3D11Backend::RenderUi() {
 }
 
 void D3D11Backend::DrawFrame(Target* t) {
+    ID3D11ShaderResourceView* shown = t ? ShownFrame(*t) : nullptr;
     float black[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
     ID3D11RenderTargetView* bb = bb_rtv_.Get();
     ctx_->OMSetRenderTargets(1, &bb, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
-    ID3D11ShaderResourceView* shown = t ? ReadableResource(*t).srv : nullptr;
     if (shown) BlitFrame(shown);
     RenderUi();
     constants_held_ = false;
