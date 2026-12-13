@@ -591,7 +591,11 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     CreateBackBufferView();
     CreateBuffers();
     CreatePassStates();
-    ready_ = ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
+    {
+        // a renderer swapped in starts while the window thread runs ImGui
+        std::lock_guard lock(app::UiLock());
+        ready_ = ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
+    }
     scale_ = app::RenderScale(guest_h_);
     msaa_set_ = app::Rdr().msaa;
     msaa_ = Samples(msaa_set_);
