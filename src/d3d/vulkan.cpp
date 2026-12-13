@@ -30,6 +30,7 @@
 #include "core/log.h"
 #include "d3d/dirty_marks.h"
 #include "d3d/occlusion.h"
+#include "d3d/pick.h"
 #include "gpu/backend_common.h"
 #include "gpu/smaa_textures.h"
 #include "gpu/spirv.h"
@@ -54,6 +55,7 @@ constexpr uint32_t kStages = 4;
 constexpr uint64_t kStaleFrames = 8;  // frames a target may go unused and still be read back
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
+constexpr uint32_t kPickCopies = 3;  // cursor pick read backs in flight, one a frame
 constexpr VkFormat kSwapFormat = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr VkFormat kDepthVk = VK_FORMAT_D32_SFLOAT_S8_UINT;  // kDepthFormat
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -674,6 +676,13 @@ private:
     bool EnsureAoTargets(uint32_t w, uint32_t h);
     void DrawOcclusionPasses(Target& rt, Target& ds, float (&c)[20], const RECT& rect, bool gtao);
 
+    // the cursor pick
+    int PickStage(const State& s);
+    void DrawPick(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk, PsoKey k,
+                  GuestExtent size, const Bindings& b);
+    bool EnsurePickTarget(uint32_t w, uint32_t h);
+    void ReadPick();
+
     // visibility tests
     uint32_t BeginCountedDraw(const State& s);
     void EndCountedDraw(uint32_t query);
@@ -737,7 +746,7 @@ private:
     // reading targets back
     bool Shrink(Image& src, Image& down, uint32_t w, uint32_t h, const ShrinkOptions& o);
     Image* PrepareCopySource(Target& t, Image& down);
-    void CopyToBuffer(Image& src, const Buffer& b, uint32_t w, uint32_t h);
+    void CopyToBuffer(Image& src, const Buffer& b, uint32_t w, uint32_t h, VkOffset3D at = {});
     bool ReadBack(Image& src, uint32_t w, uint32_t h, std::vector<uint8_t>& out);
     struct Late;
     void ResetLate(Late& l, const Target& t);
@@ -820,6 +829,11 @@ private:
     Image smaa_[kSmaaTargets];
     Image smaa_lut_[2];  // area, search
     Image ao_[2];  // ambient occlusion: the raw pass and its first blur, each with view z beside it
+    // the cursor pick: draws reading the picked texture also write where they read it, cleared once a frame
+    Image pick_;
+    uint64_t pick_frame_ = UINT64_MAX;
+    Buffer pick_rb_[kPickCopies];
+    uint64_t pick_value_[kPickCopies] = {};  // the submit filling each read back, 0 for none
 
     std::unordered_map<uint64_t, ComPtr<ID3DBlob>> blobs_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
@@ -975,6 +989,8 @@ VulkanBackend::~VulkanBackend() {
         for (Image& i : smaa_) DestroyImage(i);
         for (Image& i : smaa_lut_) DestroyImage(i);
         for (Image& i : ao_) DestroyImage(i);
+        DestroyImage(pick_);
+        for (Buffer& b : pick_rb_) DestroyBuffer(b);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
         vkDestroyPipelineLayout(device_, layout_, nullptr);
         vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
@@ -2701,6 +2717,85 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     uint32_t query = BeginCountedDraw(s);
     DrawGeometry(a);
     EndCountedDraw(query);
+    if (g_pick_texture) DrawPick(s, a, sh, pk, k, size, b);
+}
+
+// the stage reading the picked texture's pixels, through any texture made over them; -1 for none
+int VulkanBackend::PickStage(const State& s) {
+    TextureDesc picked;
+    if (!Describe(g_pick_texture, picked)) return -1;
+    for (int i = 0; i < int(kStages); i++) {
+        TextureDesc d;
+        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d) && d.data == picked.data) return i;
+    }
+    return -1;
+}
+
+// the draw again into pick_, writing the picked texture's coordinates with the draw's bindings
+void VulkanBackend::DrawPick(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk, PsoKey k,
+                             GuestExtent size, const Bindings& b) {
+    int stage = PickStage(s);
+    bool points = a.topology == Topology::Points;
+    if (stage < 0 || sh.quad || points || !bound_rt_ || !EnsurePickTarget(bound_rt_->w, bound_rt_->h)) return;
+    uint64_t ph;
+    ID3DBlob* ps = Compile(PickHlsl(pk, stage), "main", "ps_6_0", ph);
+    if (!ps) return;
+    k.ps = ph;
+    k.has_rt = 1;
+    k.rtfmt = kPickFormat;
+    k.msaa = 0;
+    k.has_ds = 0;
+    k.blend = 0;
+    k.wmask = kAllChannels;
+    k.zen = 0;
+    k.zwrite = 0;
+    k.sten = 0;
+    VkPipeline pipeline = EnsurePipeline(k, sh.vs_code, ps);
+    if (!pipeline) return;
+    if (pick_frame_ != presents_) {
+        Transition(pick_, kCopyDest);
+        VkClearColorValue none{{-1, -1, 0, 0}};
+        VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(Cmd(), pick_.image, kCopyDest, &none, 1, &all);
+        pick_frame_ = presents_;
+    }
+    BeginRendering(&pick_, nullptr);
+    vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    PushBindings(b);
+    SetViewportScissor(s, size.w);
+    SetBlendFactorStencilRef(s);
+    DrawGeometry(a);
+}
+
+bool VulkanBackend::EnsurePickTarget(uint32_t w, uint32_t h) {
+    if (pick_.image && pick_.w == w && pick_.h == h) return true;
+    if (!CreatePostImage(pick_, kPickFormat, w, h)) return false;
+    pick_frame_ = UINT64_MAX;
+    return true;
+}
+
+// a slot done on the GPU becomes the pick, then the texel under the cursor goes into it when this frame drew one
+void VulkanBackend::ReadPick() {
+    uint32_t slot = uint32_t(presents_ % kPickCopies);
+    uint64_t& pending = pick_value_[slot];
+    if (pending && pending <= Completed()) {
+        float uv[2];
+        std::memcpy(uv, pick_rb_[slot].mem.map, sizeof(uv));
+        bool on = uv[0] >= 0 && uv[1] >= 0;
+        g_picked = on ? uint64_t(std::bit_cast<uint32_t>(uv[0])) << 32 | std::bit_cast<uint32_t>(uv[1]) : 0;
+        pending = 0;
+    }
+    if (pick_frame_ != presents_) {
+        if (!pending) g_picked = 0;
+        return;
+    }
+    if (pending) return;
+    Buffer& rb = pick_rb_[slot];
+    if (!rb.buffer && !CreateBuffer(sizeof(float) * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, rb)) return;
+    uint32_t x = std::min(uint32_t(std::max(g_pick_x.load(), 0.0f) * float(pick_.w)), pick_.w - 1);
+    uint32_t y = std::min(uint32_t(std::max(g_pick_y.load(), 0.0f) * float(pick_.h)), pick_.h - 1);
+    CopyToBuffer(pick_, rb, 1, 1, {int32_t(x), int32_t(y), 0});
+    pending = value_ + 1;  // the next Submit signals it
 }
 
 // kAoHlsl over multisampled depth
@@ -3413,6 +3508,7 @@ void VulkanBackend::Present(const Surface& front) {
     bool show = !minimized_ && swapchain_ && Acquire(f.acquired, index);
     g_perf.swap += PerfMs(perf_swap);
     if (show) DrawFrame(t, index);
+    ReadPick();
     Presenting p{f.acquired, show ? rendered_[index] : VK_NULL_HANDLE};
     Submit(false, show ? &p : nullptr);
     present_value_[presents_ % (kFrames + 1)].store(value_);
@@ -3471,11 +3567,11 @@ Image* VulkanBackend::PrepareCopySource(Target& t, Image& down) {
     return r;
 }
 
-// rows packed, then made visible to the CPU for when the submit is done
-void VulkanBackend::CopyToBuffer(Image& src, const Buffer& b, uint32_t w, uint32_t h) {
+// w x h from at, rows packed, then made visible to the CPU for when the submit is done
+void VulkanBackend::CopyToBuffer(Image& src, const Buffer& b, uint32_t w, uint32_t h, VkOffset3D at) {
     Transition(src, kCopySource);
     EndRendering();
-    VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, at, {w, h, 1}};
     vkCmdCopyImageToBuffer(Cmd(), src.image, kCopySource, b.buffer, 1, &c);
     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
